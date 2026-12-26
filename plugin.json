@@ -1,7 +1,7 @@
 {
   "id": "airplay",
   "name": "AirPlay",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Колонка в списке AirPlay на iPhone, iPad, Mac и компьютере. Свой лёгкий приёмник AirPlay 1 и 2, без сервера.",
   "author": "Marker284",
   "kind": "rust",
@@ -34,6 +34,18 @@
       "label": "Имя в списке AirPlay",
       "type": "text",
       "default": "Яндекс Станция"
+    },
+    {
+      "key": "icon",
+      "label": "Значок в списке AirPlay",
+      "type": "select",
+      "default": "Колонка",
+      "options": [
+        "Колонка",
+        "HomePod mini",
+        "HomePod"
+      ],
+      "hint": "С HomePod колонка представляется телефону как HomePod. Если пропала из списка или не играет, верните «Колонка». Телефон может показать новый значок не сразу"
     },
     {
       "key": "volume",

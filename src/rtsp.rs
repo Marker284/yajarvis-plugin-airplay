@@ -33,6 +33,8 @@ pub const FEATURES: u64 = {
 };
 
 pub struct Identity {
+    /// Модель, по которой отправитель выбирает значок.
+    pub model: &'static str,
     pub name: String,
     pub mac: [u8; 6],
     pub uuid: String,
@@ -182,6 +184,9 @@ struct Conn {
     // AirPlay 2
     clock: u64,
     stream: Arc<AtomicBool>,
+    /// Канал управления: от HomePod его ждут рядом с музыкой или вместо неё.
+    control: Arc<AtomicBool>,
+    control_events: Option<Arc<Events>>,
 }
 
 fn unmap(ip: IpAddr) -> IpAddr {
@@ -210,7 +215,7 @@ impl Conn {
             core, s, peer, local,
             raw: vec![], plain: vec![], crypt: None, pending: None, secret: vec![],
             srp: None, srp_key: vec![], verify: None, session: None, format: None, aes: None, clock: NTP,
-            stream: Arc::new(AtomicBool::new(true)),
+            stream: Arc::new(AtomicBool::new(true)), control: Arc::default(), control_events: None,
         })
     }
 
@@ -635,7 +640,7 @@ impl Conn {
             ("deviceID", s(&i.device_id())),
             ("features", Value::from(FEATURES)),
             ("initialVolume", Value::Real(self.core.station.volume() as f64)),
-            ("model", s(crate::MODEL)),
+            ("model", s(i.model)),
             ("name", s(&i.name)),
             ("pi", s(&i.uuid)),
             ("psi", s(&i.uuid)),
@@ -784,10 +789,14 @@ impl Conn {
             }
             "FLUSH" => self.flush(r),
             "TEARDOWN" => {
-                let partial = !r.body.is_empty() && body()?.as_dictionary().is_some_and(|d| d.contains_key("streams"));
-                if partial {
-                    self.end_stream();
-                    (self.core.changed)();
+                let v = if r.body.is_empty() { None } else { Some(body()?) };
+                if let Some(streams) = v.as_ref().and_then(Value::as_dictionary).and_then(|d| d.get("streams")) {
+                    let control = |s: &Value| s.as_dictionary().is_some_and(|d| number(d.get("type")) == Some(CONTROL));
+                    // Закрыли один канал управления: музыка продолжается.
+                    if !streams.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(control)) {
+                        self.end_stream();
+                        (self.core.changed)();
+                    }
                 } else {
                     self.release();
                 }
@@ -815,6 +824,13 @@ impl Conn {
         let v = v.as_dictionary().ok_or("нет параметров")?;
         let Some(streams) = v.get("streams").and_then(Value::as_array) else {
             let protocol = v.get("timingProtocol").and_then(Value::as_string).unwrap_or("PTP");
+            if v.get("isRemoteControlOnly").and_then(Value::as_boolean) == Some(true) && self.session.is_none() {
+                // Только пульт: у того, кто сейчас играет, колонку не отбираем.
+                let events = Events::listen(self.peer.ip(), &self.secret, self.control.clone()).map_err(|e| e.to_string())?;
+                let port = events.port;
+                self.control_events = Some(events);
+                return Ok(Reply::plist(dict([("eventPort", Value::from(port as u64)), ("timingPort", Value::from(0u64))])));
+            }
             let s = self.claim(r)?;
             self.end_stream();
             let events = Events::listen(self.peer.ip(), &self.secret, s.stop.clone()).map_err(|e| e.to_string())?;
@@ -840,9 +856,20 @@ impl Conn {
                 ])),
             ])));
         };
-        let s = self.session.clone().ok_or("сеанс не открыт")?;
         let st = streams.first().and_then(Value::as_dictionary).ok_or("нет потока")?;
         let kind = number(st.get("type")).unwrap_or(0);
+        if kind == CONTROL {
+            let l = TcpListener::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+            let port = l.local_addr().map_err(|e| e.to_string())?.port();
+            let (stop, peer) = (self.control.clone(), self.peer.ip());
+            std::thread::spawn(move || drain(l, peer, &stop));
+            return Ok(Reply::plist(dict([("streams", Value::Array(vec![dict([
+                ("type", Value::from(kind)),
+                ("streamID", Value::from(1u64)),
+                ("dataPort", Value::from(port as u64)),
+            ])]))])));
+        }
+        let s = self.session.clone().ok_or("сеанс не открыт")?;
         let format = number(st.get("audioFormat")).unwrap_or(0);
         let key: [u8; 32] = st.get("shk").and_then(Value::as_data).and_then(|k| k.try_into().ok()).ok_or("нет ключа потока")?;
         let codec = match (kind, format) {
@@ -890,6 +917,7 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
+        self.control.store(true, Ordering::Relaxed);
         self.release();
     }
 }
@@ -955,6 +983,34 @@ impl Wire {
 }
 
 /// Буферизованный поток AirPlay 2 по TCP.
+/// Поток канала управления (MediaRemote).
+const CONTROL: u64 = 130;
+
+/// Команд через этот канал колонка не принимает, но без него отправитель бросает соединение.
+fn drain(l: TcpListener, peer: IpAddr, stop: &AtomicBool) {
+    let _ = l.set_nonblocking(true);
+    let mut s: Option<TcpStream> = None;
+    let mut b = [0; 4096];
+    while !stop.load(Ordering::Relaxed) {
+        match &mut s {
+            None => match l.accept() {
+                Ok((c, from)) if unmap(from.ip()) == peer => {
+                    let _ = c.set_nonblocking(false);
+                    let _ = c.set_read_timeout(Some(Duration::from_millis(500)));
+                    s = Some(c);
+                }
+                _ => std::thread::sleep(Duration::from_millis(50)),
+            },
+            Some(c) => match c.read(&mut b) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(_) => return,
+            },
+        }
+    }
+}
+
 fn buffered(l: TcpListener, peer: IpAddr, key: [u8; 32], player: &Player, id: u64, stop: &AtomicBool) -> Res<()> {
     let e = |e: std::io::Error| e.to_string();
     l.set_nonblocking(true).map_err(e)?;

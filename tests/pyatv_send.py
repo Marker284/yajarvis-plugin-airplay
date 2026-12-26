@@ -13,7 +13,7 @@ async def main():
     c.add_service(ManualService("test",Protocol.RAOP,port,p))
     if v=="2":
         import os
-        c.add_service(ManualService("test2",Protocol.AirPlay,port,{"features":os.environ["FEATURES"],"flags":"0x4","model":"YaJarvis1,1"}))
+        c.add_service(ManualService("test2",Protocol.AirPlay,port,{"features":os.environ["FEATURES"],"flags":"0x4","model":os.environ.get("MODEL","YaJarvis1,1")}))
     from pyatv.storage.memory_storage import MemoryStorage
     from pyatv.settings import AirPlayVersion
     st=MemoryStorage(); (await st.get_settings(c)).protocols.raop.protocol_version=AirPlayVersion.V2 if v=="2" else AirPlayVersion.V1

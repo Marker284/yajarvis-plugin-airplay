@@ -23,7 +23,14 @@ use std::{
 };
 use tokio::sync::Notify;
 
-pub const MODEL: &str = "YaJarvis1,1";
+/// Значок в списке AirPlay отправитель выбирает сам, по модели приёмника.
+fn model(icon: &str) -> &'static str {
+    match icon {
+        "HomePod mini" => "AudioAccessory5,1",
+        "HomePod" => "AudioAccessory1,1",
+        _ => "YaJarvis1,1",
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 struct Config {
@@ -31,6 +38,7 @@ struct Config {
     v2: bool,
     shift_ms: i64,
     whole: bool,
+    model: &'static str,
     verbose: bool,
 }
 
@@ -47,13 +55,14 @@ impl Config {
             v2: s.get("version").and_then(Value::as_str) != Some("AirPlay 1"),
             shift_ms: s.get("shift").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())).unwrap_or(0.0).clamp(-500.0, 500.0) as i64,
             whole: s.get("volume").and_then(Value::as_str) != Some("Только музыка"),
+            model: model(s.get("icon").and_then(Value::as_str).unwrap_or("")),
             verbose: s.get("verbose").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 }
 
 /// Ключ, UUID и MAC сохраняются: иначе отправители видят каждый раз новую колонку.
-fn identity(name: &str, dir: &Path) -> Identity {
+fn identity(name: &str, model: &'static str, dir: &Path) -> Identity {
     let file = dir.join("identity");
     let seed: [u8; 48] = std::fs::read(&file).ok().and_then(|b| b.try_into().ok()).unwrap_or_else(|| {
         let b = crypto::random::<48>();
@@ -74,6 +83,7 @@ fn identity(name: &str, dir: &Path) -> Identity {
         });
     Identity {
         name: name.into(),
+        model,
         mac,
         uuid: remote::uuid(seed[32..].try_into().unwrap()),
         key: ed25519_dalek::SigningKey::from_bytes(&seed[..32].try_into().unwrap()),
@@ -102,7 +112,7 @@ struct Receiver {
 impl Receiver {
     fn start(c: &Config, dir: &Path, player: Arc<Player>, station: Arc<Station>, changed: Arc<Notify>, advertise: bool) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
-        let id = identity(&c.name, dir);
+        let id = identity(&c.name, c.model, dir);
         // Порт общий для обеих версий: PipeWire и другие отправители запоминают его и после
         // переключения версии стучались бы в закрытый.
         let port = 7000;
@@ -173,17 +183,17 @@ fn announce(core: &Core, port: u16) -> Result<mdns_sd::ServiceDaemon, mdns_sd::E
     for (kind, name) in services(core) {
         let txt: Vec<(&str, &str)> = match (kind, core.v2) {
             ("_airplay._tcp.local.", _) => vec![
-                ("srcvers", "366.0"), ("deviceid", &id), ("features", &features), ("flags", "0x4"), ("model", MODEL),
+                ("srcvers", "366.0"), ("deviceid", &id), ("features", &features), ("flags", "0x4"), ("model", i.model),
                 ("protovers", "1.1"), ("acl", "0"), ("rsf", "0x0"), ("pi", &i.uuid), ("gid", &i.uuid), ("psi", &i.uuid),
                 ("gcgl", "0"), ("igl", "0"), ("pk", &pk),
             ],
             (_, true) => vec![
                 ("txtvers", "1"), ("ch", "2"), ("cn", "0,1"), ("da", "true"), ("et", "0,1"), ("md", "0,1,2"), ("sr", "44100"), ("ss", "16"),
-                ("tp", "UDP"), ("vn", "65537"), ("vs", "366.0"), ("am", MODEL), ("sf", "0x4"), ("ft", &features), ("pk", &pk),
+                ("tp", "UDP"), ("vn", "65537"), ("vs", "366.0"), ("am", i.model), ("sf", "0x4"), ("ft", &features), ("pk", &pk),
             ],
             _ => vec![
                 ("txtvers", "1"), ("ch", "2"), ("cn", "0,1"), ("ek", "1"), ("et", "0,1"), ("md", "0,1,2"), ("sr", "44100"), ("ss", "16"),
-                ("sv", "false"), ("da", "true"), ("pw", "false"), ("tp", "UDP"), ("vn", "65537"), ("vs", "105.1"), ("am", MODEL), ("sf", "0x4"),
+                ("sv", "false"), ("da", "true"), ("pw", "false"), ("tp", "UDP"), ("vn", "65537"), ("vs", "105.1"), ("am", i.model), ("sf", "0x4"),
             ],
         };
         daemon.register(mdns_sd::ServiceInfo::new(kind, &name, &host, "", port, &txt[..])?.enable_addr_auto())?;
@@ -360,7 +370,7 @@ impl Plugin for AirPlay {
         let old = std::mem::replace(&mut *self.0.config.lock().unwrap(), new.clone());
         self.0.player.set_shift(new.shift_ms);
         self.0.station.configure(new.whole);
-        if (&old.name, old.v2, old.verbose) != (&new.name, new.v2, new.verbose) {
+        if (&old.name, old.v2, old.model, old.verbose) != (&new.name, new.v2, new.model, new.verbose) {
             let me = self.0.clone();
             std::thread::spawn(move || me.restart());
         }
@@ -408,6 +418,7 @@ fn standalone(args: &[String]) -> Result<(), String> {
     let mut s = Map::new();
     s.insert("version".into(), json!(format!("AirPlay {}", args.first().map_or("2", String::as_str))));
     s.insert("name".into(), json!(args.get(1).map_or("AirPlay тест", String::as_str)));
+    s.insert("icon".into(), json!(std::env::var("ICON").unwrap_or_default()));
     s.insert("verbose".into(), json!(true));
     let player = Player::new(Arc::new(Clocks::default()));
     spawn_player(player.clone(), None, args.get(2).map_or("aplay", String::as_str));
