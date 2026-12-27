@@ -23,7 +23,11 @@
 2. В панели колонки откройте каталог плагинов, найдите **AirPlay** и нажмите «Установить».
 3. На телефоне или компьютере выберите в списке AirPlay **«Яндекс Станция»**. Имя меняется в настройках.
 
-Вручную: скачайте из [последнего выпуска](https://github.com/Marker284/yajarvis-plugin-airplay/releases/latest) `jarvis-plugin-arm64.zip` (Мини 2, Лайт, Макс) или `jarvis-plugin-armv7.zip` (Мини 1) и нажмите «Плагин из файла».
+Вручную: скачайте из [последнего выпуска](https://github.com/Marker284/yajarvis-plugin-airplay/releases/latest) `jarvis-plugin-arm64.zip` (Мини 2, Лайт, Макс), `jarvis-plugin-armv7.zip` (Мини 1) или `jarvis-plugin-android-arm64.zip` (Станция 1 на Android, Jarvis с Android-сборкой) и нажмите «Плагин из файла».
+
+## Станция 1 (Android)
+
+Android-сборка рассчитана на Яндекс Станцию 1 (`YNDX-0001`, `tulip`, Android 6.0.1) с Android-сборкой Jarvis. Звук стерео 48 кГц сводится в моно и отдаётся OpenSL ES-помощнику ядра `/data/opt/jarvisd/mini1-pcm`, поэтому AirPlay смешивается с Алисой через AudioFlinger. Громкость с телефона пока меняет только громкость AirPlay, не общую громкость колонки. mDNS работает через встроенный обход отсутствующих в bionic API 23 `getifaddrs`/`freeifaddrs` по `SIOCGIFCONF`.
 
 ## Настройки
 
@@ -51,8 +55,10 @@ PipeWire видит колонку, если включён модуль `libpip
 ## Сборка и проверки
 
 ```sh
-rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
-./build.sh            # dist/jarvis-plugin-arm64.zip и dist/jarvis-plugin-armv7.zip
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-linux-android
+# для android-arm64 нужен Android NDK r25+ в ANDROID_NDK_HOME (или стандартный путь)
+./build.sh            # dist/jarvis-plugin-{arm64,armv7,android-arm64}.zip
+./build.sh android-arm64   # только Android-сборка
 cargo test            # модульные проверки
 cargo build --release && tests/e2e.sh out && tests/check.py out   # AirPlay 2 целиком и точность синхронизации
 tests/pyatv.sh 1 out /путь/к/python-с-pyatv   # независимый отправитель

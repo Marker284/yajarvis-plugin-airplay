@@ -16,7 +16,12 @@ use symphonia_core::{
 pub const OUT_RATE: f64 = 48_000.0;
 /// Порция вывода, 20 мс.
 const CHUNK: usize = 960;
+#[cfg(not(target_os = "android"))]
 const PIPE_BYTES: i32 = 8192;
+/// На Android моно-PCM идёт в OpenSL ES через android-pcm (mini1-pcm): шесть слотов по 40 мс.
+#[cfg(target_os = "android")]
+const ALSA_US: u32 = 240_000;
+#[cfg(not(target_os = "android"))]
 const ALSA_US: u32 = 100_000;
 /// Сколько звука впереди, когда запись упирается в заполненный буфер:
 /// ALSA + порция в руках у aplay + две порции в канале. Проверено в tests/e2e.sh.
@@ -622,9 +627,21 @@ struct Output {
     device: String,
 }
 
+/// Станция 1 (Android): OpenSL ES-помощник ядра принимает моно S16_LE 48 кГц.
+fn downmix_mono(pcm: &[u8]) -> Vec<u8> {
+    let mut mono = Vec::with_capacity(pcm.len() / 2);
+    for f in pcm.chunks_exact(4) {
+        let l = i16::from_le_bytes([f[0], f[1]]) as i32;
+        let r = i16::from_le_bytes([f[2], f[3]]) as i32;
+        mono.extend_from_slice(&(((l + r) / 2) as i16).to_le_bytes());
+    }
+    mono
+}
+
 impl Output {
     fn select(&mut self, device: Option<&str>) {
-        let device = device.unwrap_or("default");
+        // На Android устройство выбирает AudioFlinger, а не aplay -D.
+        let device = if cfg!(target_os = "android") { "default" } else { device.unwrap_or("default") };
         if device != self.device {
             self.close();
             self.device = device.into();
@@ -647,18 +664,30 @@ impl Output {
         if pcm.is_empty() {
             return Ok(());
         }
+        let mono;
+        let pcm = if cfg!(target_os = "android") {
+            mono = downmix_mono(pcm);
+            mono.as_slice()
+        } else {
+            pcm
+        };
         if self.child.is_none() {
-            use std::os::fd::AsRawFd;
-            let mut child = Command::new(&self.sink.aplay)
-                .args(["-q", "-D", &self.device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"])
-                .args(["-B", &ALSA_US.to_string(), "-F", &(ALSA_US / 5).to_string()])
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()?;
+            let mut cmd = Command::new(&self.sink.aplay);
+            if cfg!(target_os = "android") {
+                cmd.arg("48000").env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs");
+            } else {
+                cmd.args(["-q", "-D", &self.device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"])
+                    .args(["-B", &ALSA_US.to_string(), "-F", &(ALSA_US / 5).to_string()])
+                    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+            }
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
             let stdin = child.stdin.take().unwrap();
             // Маленький канал: меньше задержка паузы и точнее синхронизация.
-            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_BYTES) };
+            #[cfg(not(target_os = "android"))]
+            {
+                use std::os::fd::AsRawFd;
+                unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, PIPE_BYTES) };
+            }
             self.child = Some((child, stdin));
         }
         self.child.as_mut().unwrap().1.write_all(pcm)
@@ -668,6 +697,12 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_downmix_averages_both_channels() {
+        let stereo = [1000i16, 3000, -2000, 2000].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+        assert_eq!(downmix_mono(&stereo), [2000i16, 0].into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>());
+    }
 
     /// Весь путь вывода: музыка, шесть секунд нулей, снова музыка.
     #[test]

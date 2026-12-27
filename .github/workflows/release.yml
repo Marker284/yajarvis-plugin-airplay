@@ -15,7 +15,7 @@ jobs:
       - name: Version matches tag
         if: startsWith(github.ref, 'refs/tags/')
         run: test "v$(jq -r .version plugin.json)" = "$GITHUB_REF_NAME"
-      - run: rustup update stable && rustup default stable && rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-linux-android
       - name: Tests
         run: cargo test --locked
       - name: Build
