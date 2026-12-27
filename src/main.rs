@@ -2,6 +2,8 @@
 mod audio;
 mod clock;
 mod crypto;
+#[cfg(target_os = "android")]
+mod android_net;
 mod remote;
 mod rtsp;
 mod station;
@@ -413,6 +415,25 @@ fn spawn_player(player: Arc<Player>, router: Option<Router>, aplay: &str) {
     });
 }
 
+/// Чем выводить звук: на Linux — aplay, на Станции 1 (Android) — OpenSL ES-помощник ядра Jarvis.
+fn output_program() -> String {
+    #[cfg(target_os = "android")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            for dir in exe.ancestors().skip(1) {
+                candidates.push(dir.join("mini1-pcm"));
+            }
+        }
+        candidates.push(PathBuf::from("/data/opt/jarvisd/mini1-pcm"));
+        return candidates.into_iter().find(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("mini1-pcm")).to_string_lossy().into_owned();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        "/usr/bin/aplay".into()
+    }
+}
+
 /// Запуск без ядра, для проверок: `airplay --standalone 1|2 [имя] [программа вместо aplay]`.
 fn standalone(args: &[String]) -> Result<(), String> {
     let mut s = Map::new();
@@ -421,7 +442,8 @@ fn standalone(args: &[String]) -> Result<(), String> {
     s.insert("icon".into(), json!(std::env::var("ICON").unwrap_or_default()));
     s.insert("verbose".into(), json!(true));
     let player = Player::new(Arc::new(Clocks::default()));
-    spawn_player(player.clone(), None, args.get(2).map_or("aplay", String::as_str));
+    let output = args.get(2).cloned().unwrap_or_else(|| if cfg!(target_os = "android") { output_program() } else { "aplay".into() });
+    spawn_player(player.clone(), None, &output);
     let advertise = std::env::var_os("NO_MDNS").is_none();
     let station = Station::new(player.clone(), false);
     let _r = Receiver::start(&Config::new(&s), Path::new("."), player, station, Arc::default(), advertise)?;
@@ -448,7 +470,8 @@ fn main() -> std::io::Result<()> {
             receiver: Mutex::default(),
             error: Mutex::default(),
         });
-        spawn_player(player, Some(router(host.clone(), tokio::runtime::Handle::current())), "/usr/bin/aplay");
+        let output = output_program();
+        spawn_player(player, Some(router(host.clone(), tokio::runtime::Handle::current())), &output);
         let me = Arc::downgrade(&shared);
         let _ = shared.station.report.set(Box::new(move |v| {
             if let Some(me) = me.upgrade() {
